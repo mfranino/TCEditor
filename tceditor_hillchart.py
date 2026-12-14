@@ -65,9 +65,18 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.plot.setAspectLocked(True)
         self.plot.invertY(True)
         splitter.addWidget(self.plot)
+        self.data_table = QtWidgets.QTableWidget(0, 4)
+        self.data_table.setObjectName("HillChartDataTable")
+        self.data_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.data_table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.data_table.setAlternatingRowColors(True)
+        self.data_table.setHorizontalHeaderLabels(["Parameter", "Row", "SVG X", "SVG Y"])
+        self.data_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
+        splitter.addWidget(self.data_table)
+        splitter.setStretchFactor(2, 0)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([320, 900])
+        splitter.setSizes([320, 900, 330])
         self.plot.scene().sigMouseClicked.connect(self._calibration_click)
         self.plot.scene().sigMouseMoved.connect(self._calibration_hover)
         self.plot.viewport().installEventFilter(self)
@@ -93,6 +102,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
             except Exception as exc:
                 errors.append(f"{Path(filename).name}: {exc}")
         self._update_summary()
+        self._refresh_data_table()
         if self.datasets:
             self.plot.autoRange()
         if errors:
@@ -165,12 +175,20 @@ class HillChartWorkspace(QtWidgets.QWidget):
         if not name or name == model.name:
             return
         model.name = name
+        if is_curve:
+            model.value = self._numeric_line_name(name)
+            model.quantity = item.parent().group.name if model.value is not None else None
+        else:
+            for curve in model.curves:
+                if curve.value is not None:
+                    curve.quantity = name
         # A display name is not an identifier; retain the original SVG IDs.
         previous = self.tree.blockSignals(True)
         try:
             item.setText(0, name if is_curve else f"{name} ({len(model.curves)})")
         finally:
             self.tree.blockSignals(previous)
+        self._refresh_data_table()
 
     def _visibility_changed(self, item, column):
         # Qt auto-tristate propagates group/file check states to their leaves.
@@ -190,7 +208,59 @@ class HillChartWorkspace(QtWidgets.QWidget):
                 item.plot_item.setPen(pg.mkPen(item.curve.color, width=3 if active else 1.5))
                 item.plot_item.setZValue(1 if active else 0)
             iterator += 1
+        self._refresh_data_table()
 
+    @staticmethod
+    def _numeric_line_name(name):
+        try:
+            value = float(name.strip().replace(',', '.'))
+        except (ValueError, TypeError):
+            return None
+        return value if np.isfinite(value) else None
+
+    def _refresh_data_table(self):
+        if not hasattr(self, 'data_table'):
+            return
+        selected = self.tree.selectedItems()
+        # A selected line limits the table to that line; a group or dataset
+        # includes its descendants. No selection shows all assigned curves.
+        scope = selected[0] if selected else None
+        entries = []
+        parameters = []
+        for address, item in self._tree_nodes():
+            if not hasattr(item, 'curve'):
+                continue
+            if scope is not None and scope not in (item, item.parent(), item.parent().parent()):
+                continue
+            curve = item.curve
+            value = self._numeric_line_name(curve.name)
+            if value is None or curve.value is None:
+                continue
+            parameter = item.parent().group.name
+            if parameter not in parameters:
+                parameters.append(parameter)
+            entries.append((parameter, value, self._display_points(curve.points)))
+        axes = ['SVG X', 'SVG Y'] if self.calibration is None else ['N11', 'Q11']
+        headers = (parameters or ['Parameter']) + ['Row'] + axes
+        table = self.data_table
+        table.setUpdatesEnabled(False)
+        try:
+            table.clearContents()
+            table.setColumnCount(len(headers))
+            table.setHorizontalHeaderLabels(headers)
+            table.setRowCount(sum(len(points) for _, _, points in entries))
+            row = 0
+            for parameter, value, points in entries:
+                col = parameters.index(parameter)
+                for index, (x, y) in enumerate(points, 1):
+                    for j, v in ((col, value), (len(parameters), index),
+                                 (len(parameters)+1, x), (len(parameters)+2, y)):
+                        cell = QtWidgets.QTableWidgetItem(str(v) if j == len(parameters) else format(v, '.12g'))
+                        cell.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                        table.setItem(row, j, cell)
+                    row += 1
+        finally:
+            table.setUpdatesEnabled(True)
 
     def _display_points(self, points):
         return points if self.calibration is None else self.calibration.transform(points)
@@ -312,6 +382,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.plot.setLabel("bottom", "N11")
         self.plot.setLabel("left", "Q11")
         self.plot.autoRange()
+        self._refresh_data_table()
 
     def _close_calibration(self, result):
         self.plot.removeItem(self.snap_marker)
@@ -387,7 +458,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         if ranges.shape != (2, 2) or not np.isfinite(ranges).all() or np.any(ranges[:, 1] <= ranges[:, 0]):
             raise ValueError("Invalid plot range")
         sizes = data["splitter_sizes"]
-        if len(sizes) != 2 or any(type(s) is not int or s < 0 for s in sizes):
+        if len(sizes) not in (2, 3) or any(type(s) is not int or s < 0 for s in sizes):
             raise ValueError("Invalid splitter sizes")
         aspect = data["aspect_locked"]
         if aspect is not False and (not isinstance(aspect, (int, float)) or not np.isfinite(aspect) or aspect <= 0):
@@ -445,7 +516,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
             self.tree.blockSignals(False)
         self._selection_changed()
         self._update_summary()
-        self.splitter.setSizes(data["splitter_sizes"])
+        sizes = data["splitter_sizes"]
+        self.splitter.setSizes(sizes if len(sizes) == 3 else [*sizes, 330])
         view = self.plot.getViewBox()
         self.plot.setLabel("bottom", "SVG X" if calibration is None else "N11")
         self.plot.setLabel("left", "SVG Y" if calibration is None else "Q11")
