@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 from hillchart_svg import import_svg, HillChartCurve
 from hillchart_3d import HillChart3DView
@@ -143,6 +143,9 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_context_menu)
+        self.merge_shortcut = QtWidgets.QShortcut(QtGui.QKeySequence("Ctrl+M"), self.tree)
+        self.merge_shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        self.merge_shortcut.activated.connect(self._merge_selected_paths)
         controls.addWidget(self.tree, 1)
         self.calibrate_button = QtWidgets.QPushButton("Calibrate")
         self.calibrate_button.setEnabled(False)
@@ -301,6 +304,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         rename = menu.addAction("Rename")
         rename.setEnabled(len(selected) == 1)
         merge = menu.addAction("Merge")
+        merge.setShortcut(QtGui.QKeySequence("Ctrl+M"))
         merge.setEnabled(self.calibration_dialog is None and self._can_merge(selected))
         delete = menu.addAction("Delete")
         delete.setEnabled(self.calibration_dialog is None and len(selected) == 1)
@@ -343,6 +347,9 @@ class HillChartWorkspace(QtWidgets.QWidget):
             del chains[j]
             max_gap = max(max_gap, gap)
         return chains[0], max_gap
+
+    def _merge_selected_paths(self):
+        self._merge_tree_items(self.tree.selectedItems())
 
     def _merge_tree_items(self, items):
         if self.calibration_dialog is not None or not self._can_merge(items):
