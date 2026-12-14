@@ -381,7 +381,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
 
     def _axis_names(self):
         if self.prototype_check.isChecked():
-            return ("Q [m³/s]", "Hn [m]")
+            return ("Hn [m]", "Q [m³/s]")
         return ("SVG X", "SVG Y") if self.calibration is None else ("N11", "Q11")
 
     def _display_value(self, parameter, value):
@@ -402,7 +402,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
             h = np.where(n11 > 0, (d*n/n11)**2, np.nan)
             q = q11*d**2*np.sqrt(h)
         valid = np.isfinite(h) & np.isfinite(q)
-        return np.stack((np.where(valid, q, np.nan), np.where(valid, h, np.nan)), axis=-1)
+        return np.stack((np.where(valid, h, np.nan), np.where(valid, q, np.nan)), axis=-1)
 
     def open_prototype_data(self):
         dialog = PrototypeDialog(self, self.prototype_data)
