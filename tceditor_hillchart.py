@@ -56,6 +56,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([320, 900])
         self.plot.scene().sigMouseClicked.connect(self._calibration_click)
+        self.plot.scene().sigMouseMoved.connect(self._calibration_hover)
+        self.plot.viewport().installEventFilter(self)
         self.tree.itemChanged.connect(self._visibility_changed)
         self.tree.itemSelectionChanged.connect(self._selection_changed)
 
@@ -129,6 +131,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         # Qt auto-tristate propagates group/file check states to their leaves.
         if hasattr(item, "plot_item"):
             item.plot_item.setVisible(item.checkState(0) == QtCore.Qt.Checked)
+            if self.calibration_dialog is not None:
+                self.snap_marker.setData([], [])
 
     def _selection_changed(self):
         selected = self.tree.selectedItems()
@@ -158,11 +162,68 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.marker = pg.ScatterPlotItem(size=12, symbol="+", pen=pg.mkPen("k", width=2))
         self.marker.setZValue(100)
         self.plot.addItem(self.marker, ignoreBounds=True)
+        self.snap_marker = pg.ScatterPlotItem(
+            size=13, symbol="o", pen=pg.mkPen("#0078d4", width=2),
+            brush=pg.mkBrush(0, 0, 0, 0))
+        self.snap_marker.setZValue(101)
+        self.plot.addItem(self.snap_marker, ignoreBounds=True)
         dialog.points_changed.connect(self._show_calibration_points)
         dialog.applied.connect(self._apply_calibration)
         dialog.finished.connect(self._close_calibration)
         self._show_calibration_points()
         dialog.show()
+
+    SNAP_RADIUS_PX = 12
+
+    def _nearest_visible_point(self, scene_pos):
+        """Return the original vertex nearest to the cursor in screen pixels."""
+        view = self.plot.getViewBox()
+        if not view.sceneBoundingRect().contains(scene_pos):
+            return None
+        # Map from plot coordinates to viewport pixels, including axis scaling,
+        # zoom, inversion and the graphics view transform.
+        transform = view.childGroup.deviceTransform(self.plot.viewportTransform())
+        cursor = self.plot.viewportTransform().map(scene_pos)
+        best = None
+        best_d2 = self.SNAP_RADIUS_PX ** 2
+        iterator = QtWidgets.QTreeWidgetItemIterator(self.tree)
+        while iterator.value():
+            item = iterator.value()
+            if hasattr(item, "plot_item") and item.plot_item.isVisible():
+                raw = item.curve.points
+                xy = self._display_points(raw)
+                if len(xy):
+                    px = transform.m11()*xy[:, 0] + transform.m21()*xy[:, 1] + transform.dx()
+                    py = transform.m12()*xy[:, 0] + transform.m22()*xy[:, 1] + transform.dy()
+                    d2 = (px-cursor.x())**2 + (py-cursor.y())**2
+                    # Exclude vertices outside the visible plotting area.
+                    bounds = view.viewRange()
+                    inside = ((xy[:, 0] >= bounds[0][0]) & (xy[:, 0] <= bounds[0][1]) &
+                              (xy[:, 1] >= bounds[1][0]) & (xy[:, 1] <= bounds[1][1]))
+                    d2 = np.where(inside & np.isfinite(d2), d2, np.inf)
+                    index = int(np.argmin(d2))
+                    if d2[index] <= best_d2:
+                        best_d2 = d2[index]
+                        best = raw[index].copy()
+            iterator += 1
+        return best
+
+    def _calibration_hover(self, scene_pos):
+        dialog = self.calibration_dialog
+        if dialog is None:
+            return
+        point = None if dialog.pick_index is None else self._nearest_visible_point(scene_pos)
+        if point is None:
+            self.snap_marker.setData([], [])
+        else:
+            xy = self._display_points(point)
+            self.snap_marker.setData(x=[xy[0]], y=[xy[1]])
+
+    def eventFilter(self, watched, event):
+        if hasattr(self, "plot") and watched is self.plot.viewport() and event.type() == QtCore.QEvent.Leave:
+            if self.calibration_dialog is not None:
+                self.snap_marker.setData([], [])
+        return super().eventFilter(watched, event)
 
     def _calibration_click(self, event):
         dialog = self.calibration_dialog
@@ -171,12 +232,13 @@ class HillChartWorkspace(QtWidgets.QWidget):
         view = self.plot.getViewBox()
         if not view.sceneBoundingRect().contains(event.scenePos()):
             return
-        p = view.mapSceneToView(event.scenePos())
-        point = np.array([p.x(), p.y()])
-        if self.calibration is not None:
-            point = self.calibration.inverse(point)
-        dialog.set_point(point)
+        point = self._nearest_visible_point(event.scenePos())
         event.accept()
+        if point is None:
+            dialog.status.setText("Move within 12 pixels of a visible curve point and click again.")
+            return
+        self.snap_marker.setData([], [])
+        dialog.set_point(point)
 
     def _show_calibration_points(self):
         dialog = self.calibration_dialog
@@ -205,6 +267,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.plot.autoRange()
 
     def _close_calibration(self, result):
+        self.plot.removeItem(self.snap_marker)
+        self.snap_marker = None
         self.plot.removeItem(self.marker)
         self.marker = None
         dialog = self.calibration_dialog
