@@ -118,6 +118,17 @@ class StackedCharacteristicWindow(MultiFileCharacteristicWindow):
         main_splitter.setSizes([330, 750, 330])
         vertical.setSizes([410, 180, 175])
 
+        # Preserve the complete characteristic workspace and its widget state.
+        self.workspace_tabs = QtWidgets.QTabWidget(self)
+        self.workspace_tabs.setObjectName("WorkspaceTabs")
+        characteristic_workspace = self.takeCentralWidget()
+        self.workspace_tabs.addTab(characteristic_workspace, "Characteristic")
+        self.hillchart_tab = QtWidgets.QWidget()
+        self.hillchart_tab.setObjectName("HilChartWorkspace")
+        self.workspace_tabs.addTab(self.hillchart_tab, "HilChart")
+        self.workspace_tabs.setCurrentIndex(0)
+        self.setCentralWidget(self.workspace_tabs)
+
         self.vis_action = QtWidgets.QAction("Import VIS measurement files...", self)
         self.vis_action.triggered.connect(self.import_vis_files)
         file_menu = self.menuBar().actions()[0].menu()
