@@ -6,6 +6,7 @@ import pyqtgraph as pg
 from qtpy import QtCore, QtWidgets
 
 from hillchart_svg import import_svg
+from hillchart_3d import HillChart3DView
 from hillchart_project import encode_dataset, save_project, load_project
 from hillchart_calibration import CalibrationDialog, TwoPointCalibration
 
@@ -64,7 +65,35 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.plot.setLabel("left", "SVG Y")
         self.plot.setAspectLocked(True)
         self.plot.invertY(True)
-        splitter.addWidget(self.plot)
+        plot_panel = QtWidgets.QWidget()
+        plot_layout = QtWidgets.QVBoxLayout(plot_panel)
+        plot_layout.setContentsMargins(0, 0, 0, 0)
+        toolbar = QtWidgets.QHBoxLayout()
+        self.view_toggle = QtWidgets.QPushButton("3D View")
+        self.view_toggle.clicked.connect(self._toggle_view)
+        toolbar.addWidget(self.view_toggle)
+        toolbar.addStretch()
+        plot_layout.addLayout(toolbar)
+        self.group_panel = QtWidgets.QWidget()
+        self.group_layout = QtWidgets.QVBoxLayout(self.group_panel)
+        self.group_layout.setContentsMargins(4, 0, 4, 0)
+        self.group_panel.hide()
+        plot_layout.addWidget(self.group_panel)
+        self.group_buttons = QtWidgets.QButtonGroup(self)
+        self.group_buttons.setExclusive(True)
+        self.group_buttons.buttonClicked.connect(self._group_3d_clicked)
+        self.group_checks = {}
+        self.group_3d_key = None
+        self.plot_stack = QtWidgets.QStackedWidget()
+        self.plot_stack.addWidget(self.plot)
+        self.view_3d = HillChart3DView()
+        self.plot_stack.addWidget(self.view_3d)
+        plot_layout.addWidget(self.plot_stack, 1)
+        self.view_3d_status = QtWidgets.QLabel()
+        self.view_3d_status.setWordWrap(True)
+        self.view_3d_status.hide()
+        plot_layout.addWidget(self.view_3d_status)
+        splitter.addWidget(plot_panel)
         self.data_table = QtWidgets.QTableWidget(0, 4)
         self.data_table.setObjectName("HillChartDataTable")
         self.data_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -103,6 +132,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
                 errors.append(f"{Path(filename).name}: {exc}")
         self._update_summary()
         self._refresh_data_table()
+        self._rebuild_3d_groups()
         if self.datasets:
             self.plot.autoRange()
         if errors:
@@ -189,6 +219,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         finally:
             self.tree.blockSignals(previous)
         self._refresh_data_table()
+        self._rebuild_3d_groups()
 
     def _visibility_changed(self, item, column):
         # Qt auto-tristate propagates group/file check states to their leaves.
@@ -196,6 +227,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
             item.plot_item.setVisible(item.checkState(0) == QtCore.Qt.Checked)
             if self.calibration_dialog is not None:
                 self.snap_marker.setData([], [])
+            self._refresh_3d()
 
     def _selection_changed(self):
         selected = self.tree.selectedItems()
@@ -271,6 +303,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         if self.calibration_dialog is not None:
             self.calibration_dialog.raise_()
             return
+        self._set_view_mode(False)
+        self.view_toggle.setEnabled(False)
         dialog = CalibrationDialog(self, self.calibration)
         self.calibration_dialog = dialog
         self.import_button.setEnabled(False)
@@ -383,6 +417,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.plot.setLabel("left", "Q11")
         self.plot.autoRange()
         self._refresh_data_table()
+        self._refresh_3d()
 
     def _close_calibration(self, result):
         self.plot.removeItem(self.snap_marker)
@@ -394,8 +429,74 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.import_button.setEnabled(True)
         self.open_project_button.setEnabled(True)
         self.save_project_button.setEnabled(True)
+        self.view_toggle.setEnabled(True)
         dialog.deleteLater()
 
+
+    def _toggle_view(self):
+        self._set_view_mode(self.plot_stack.currentIndex() == 0)
+
+    def _set_view_mode(self, use_3d):
+        self.plot_stack.setCurrentIndex(1 if use_3d else 0)
+        self.view_toggle.setText("2D View" if use_3d else "3D View")
+        self.group_panel.setVisible(use_3d)
+        self.view_3d_status.setVisible(use_3d)
+        if use_3d:
+            self._rebuild_3d_groups()
+
+    def _rebuild_3d_groups(self):
+        for button in list(self.group_checks.values()):
+            self.group_buttons.removeButton(button)
+            self.group_layout.removeWidget(button)
+            button.deleteLater()
+        self.group_checks.clear()
+        for address, node in self._tree_nodes():
+            if not hasattr(node, "group"):
+                continue
+            key = address
+            label = f"{node.parent().text(0)} / {node.group.name}"
+            check = QtWidgets.QCheckBox(label)
+            self.group_buttons.addButton(check)
+            self.group_layout.addWidget(check)
+            self.group_checks[key] = check
+        if self.group_3d_key not in self.group_checks:
+            self.group_3d_key = None
+        if self.group_3d_key is not None:
+            self.group_checks[self.group_3d_key].setChecked(True)
+        self._refresh_3d()
+
+    def _group_3d_clicked(self, button):
+        self.group_3d_key = next((key for key, check in self.group_checks.items()
+                                  if check is button), None)
+        self._refresh_3d(reset_camera=True)
+
+    def _refresh_3d(self, reset_camera=False):
+        if not hasattr(self, "plot_stack") or self.plot_stack.currentIndex() != 1:
+            return
+        group = next((node for address, node in self._tree_nodes()
+                      if address == self.group_3d_key and hasattr(node, "group")), None)
+        curves = []
+        if group is not None:
+            for i in range(group.childCount()):
+                leaf = group.child(i)
+                curve = leaf.curve
+                value = self._numeric_line_name(curve.name)
+                if value is None or curve.value is None or leaf.checkState(0) != QtCore.Qt.Checked:
+                    continue
+                xy = self._display_points(curve.points)
+                xyz = np.column_stack((xy, np.full(len(xy), value)))
+                if len(xyz) >= 2 and np.isfinite(xyz).all():
+                    curves.append((xyz, curve.color))
+        axes = ("SVG X", "SVG Y") if self.calibration is None else ("N11", "Q11")
+        self.view_3d.set_curves(curves, (*axes, group.group.name if group is not None else "Parameter"),
+                                reset_camera=reset_camera)
+        if group is None:
+            message = "Select one group above to display its 3D curves."
+        elif not curves:
+            message = "No visible curves with assigned numeric values in this group."
+        else:
+            message = f"{group.group.name}: {len(curves)} curves | Z = line value"
+        self.view_3d_status.setText(message)
 
     def _tree_nodes(self):
         """Stable positional addresses within the serialized dataset order."""
@@ -412,6 +513,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         view = self.plot.getViewBox()
         return {
             "datasets": [encode_dataset(d) for d in self.datasets.values()],
+            "view_3d": self.plot_stack.currentIndex() == 1,
+            "group_3d": list(self.group_3d_key) if self.group_3d_key is not None else None,
             "characteristic": self.window().characteristic_project_payload(),
             "calibration": None if self.calibration is None else {
                 "source": self.calibration.source.tolist(),
@@ -493,6 +596,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
 
     def _restore_project(self, data, datasets):
         calibration, states = self._validate_project(data, datasets)
+        self._set_view_mode(False)
         self.tree.clear()
         self.plot.clear()
         self.datasets.clear()
@@ -527,6 +631,10 @@ class HillChartWorkspace(QtWidgets.QWidget):
         view.setAspectLocked(aspect is not False, ratio=aspect if aspect else 1)
         view.setRange(xRange=data["view_range"][0], yRange=data["view_range"][1], padding=0)
         view.enableAutoRange(x=data["auto_range"][0], y=data["auto_range"][1])
+        key = data.get("group_3d")
+        self.group_3d_key = tuple(key) if key is not None else None
+        self._rebuild_3d_groups()
+        self._set_view_mode(bool(data.get("view_3d", False)))
 
     def open_project(self):
         if self.calibration_dialog is not None:
