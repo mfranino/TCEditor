@@ -182,7 +182,38 @@ def svg_transform(data):
     return matrix
 
 
-def import_svg(filename, tolerance=0.25):
+def group_paths_by_color(groups):
+    """Regroup imported curves by their effective stroke color."""
+    from qtpy.QtGui import QColor
+
+    by_color = {}
+    for group in groups:
+        for curve in group.curves:
+            color = curve.color.strip()
+            # Qt normalizes named and hexadecimal colors; handle SVG rgb()
+            # separately because QColor does not parse CSS function syntax.
+            match = re.fullmatch(r"rgb\(\s*([^,]+),\s*([^,]+),\s*([^,]+)\s*\)", color, re.I)
+            if match:
+                try:
+                    rgb = [round(float(v.strip()[:-1])*255/100) if v.strip().endswith("%")
+                           else round(float(v)) for v in match.groups()]
+                    color = "#{:02x}{:02x}{:02x}".format(*(max(0, min(255, v)) for v in rgb))
+                except (ValueError, OverflowError):
+                    pass
+            qcolor = QColor(color)
+            key = qcolor.name() if qcolor.isValid() and qcolor.alpha() == 255 else color.casefold()
+            if key not in by_color:
+                gid = f"color-{len(by_color)+1}"
+                by_color[key] = HillChartGroup(gid, key, key if qcolor.isValid() else color, [])
+            target = by_color[key]
+            curve.group_id = target.id
+            if qcolor.isValid() and qcolor.alpha() == 255:
+                curve.color = key
+            target.curves.append(curve)
+    return list(by_color.values())
+
+
+def import_svg(filename, tolerance=0.25, group_by_color=False):
     """Read groups and stroked paths, keeping source coordinates and IDs.
 
     Background rectangles and non-linework decorations are not imported.
@@ -212,7 +243,10 @@ def import_svg(filename, tolerance=0.25):
         matrix = parent_matrix @ svg_transform(el.get("transform", ""))
         if not np.isfinite(matrix).all():
             raise ValueError("Non-finite cumulative SVG transform")
-        color = stroke(el, color)
+        resolved = stroke(el, color).strip()
+        color = color if resolved.casefold() == "inherit" else resolved
+        if color.casefold() == "none":
+            color = "none"
         if kind == "g":
             gid = el.get("id", f"group-{len(groups)+1}")
             label = next((v for k, v in el.attrib.items() if k.endswith("}label")), gid)
@@ -247,4 +281,6 @@ def import_svg(filename, tolerance=0.25):
     groups = [g for g in groups if g.curves]
     if not groups:
         raise ValueError("No supported stroked SVG paths found")
+    if group_by_color:
+        groups = group_paths_by_color(groups)
     return HillChartDataset(path.name, str(path), groups)
