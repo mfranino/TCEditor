@@ -295,8 +295,60 @@ class HillChartWorkspace(QtWidgets.QWidget):
             return
         menu = QtWidgets.QMenu(self.tree)
         rename = menu.addAction("Rename")
-        if menu.exec(self.tree.viewport().mapToGlobal(position)) == rename:
+        delete = menu.addAction("Delete")
+        delete.setEnabled(self.calibration_dialog is None)
+        action = menu.exec(self.tree.viewport().mapToGlobal(position))
+        if action == rename:
             self._rename_tree_item(item)
+        elif action == delete:
+            self._delete_tree_item(item)
+
+    def _delete_tree_item(self, item):
+        if self.calibration_dialog is not None:
+            return
+        is_curve = hasattr(item, "curve")
+        group_node = item.parent() if is_curve else item
+        root = group_node.parent()
+        dataset = list(self.datasets.values())[self.tree.indexOfTopLevelItem(root)]
+        group = group_node.group
+        name = item.curve.name if is_curve else group.name
+        message = (f'Delete line "{name}"?' if is_curve else
+                   f'Delete group "{name}" and all {len(group.curves)} lines?')
+        if QtWidgets.QMessageBox.question(
+                self, "Delete", message + "\nThe original SVG file will not be changed.",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+            return
+        # Preserve the selected 3D group by identity, not positional address.
+        selected_group = next((node.group for address, node in self._tree_nodes()
+                               if address == self.group_3d_key and hasattr(node, "group")), None)
+        previous = self.tree.blockSignals(True)
+        try:
+            if is_curve:
+                self.plot.removeItem(item.plot_item)
+                index = group_node.indexOfChild(item)
+                del group.curves[index]
+                group_node.takeChild(index)
+            else:
+                for i in range(group_node.childCount()):
+                    self.plot.removeItem(group_node.child(i).plot_item)
+                group.curves.clear()
+            if not group.curves:
+                index = root.indexOfChild(group_node)
+                del dataset.groups[index]
+                root.takeChild(index)
+            else:
+                group_node.setText(0, f"{group.name} ({len(group.curves)})")
+            if not dataset.groups:
+                self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(root))
+                del self.datasets[dataset.source_path]
+        finally:
+            self.tree.blockSignals(previous)
+        self.group_3d_key = next((address for address, node in self._tree_nodes()
+                                  if hasattr(node, "group") and node.group is selected_group), None)
+        self._selection_changed()
+        self._update_summary()
+        self._rebuild_3d_groups()
 
     def _rename_tree_item(self, item):
         is_curve = hasattr(item, "curve")
