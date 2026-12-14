@@ -11,11 +11,76 @@ from hillchart_project import encode_dataset, save_project, load_project
 from hillchart_calibration import CalibrationDialog, TwoPointCalibration
 
 
+def validate_prototype(data):
+    if data is None:
+        return None
+    d, n = float(data["D"]), float(data["n"])
+    c = np.asarray(data["a0_coefficients"], dtype=float)
+    if not np.isfinite([d, n]).all() or d <= 0 or n <= 0:
+        raise ValueError("Diameter and speed must be positive finite numbers.")
+    if c.ndim != 1 or not c.size or not np.isfinite(c).all():
+        raise ValueError("Enter finite polynomial coefficients, starting with c0.")
+    return {"D": d, "n": n, "a0_coefficients": c.tolist()}
+
+
+class PrototypeDialog(QtWidgets.QDialog):
+    def __init__(self, parent, data):
+        super().__init__(parent)
+        self.setWindowTitle("Prototype data")
+        self.data = data
+        layout = QtWidgets.QFormLayout(self)
+        self.diameter = QtWidgets.QLineEdit()
+        self.speed = QtWidgets.QLineEdit()
+        self.coefficients = QtWidgets.QPlainTextEdit()
+        self.coefficients.setPlaceholderText("c0\nc1\nc2\n...")
+        self.coefficients.setMaximumHeight(150)
+        layout.addRow("Reference diameter [m]", self.diameter)
+        layout.addRow("Rotational speed [rpm]", self.speed)
+        layout.addRow(QtWidgets.QLabel("a0 prototype [mm] = c0 + c1*a0 model + c2*a0 model² + ..."))
+        layout.addRow("Coefficients (one per line, c0 first)", self.coefficients)
+        self.preview_input = QtWidgets.QLineEdit()
+        self.preview = QtWidgets.QLabel("—")
+        layout.addRow("Model a0 [mm] (optional preview)", self.preview_input)
+        layout.addRow("Prototype a0 [mm]", self.preview)
+        self.coefficients.textChanged.connect(self.update_preview)
+        self.preview_input.textChanged.connect(self.update_preview)
+        if data is not None:
+            self.diameter.setText(str(data["D"]))
+            self.speed.setText(str(data["n"]))
+            self.coefficients.setPlainText("\n".join(map(str, data["a0_coefficients"])))
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+
+    def read_coefficients(self):
+        return [float(v) for v in self.coefficients.toPlainText().split()]
+
+    def update_preview(self):
+        try:
+            c = self.read_coefficients()
+            x = float(self.preview_input.text())
+            y = np.polynomial.polynomial.polyval(x, c)
+            self.preview.setText(format(y, ".12g") if np.isfinite(y) else "—")
+        except (ValueError, IndexError):
+            self.preview.setText("—")
+
+    def save(self):
+        try:
+            self.data = validate_prototype({"D": self.diameter.text(), "n": self.speed.text(),
+                                            "a0_coefficients": self.read_coefficients()})
+        except (ValueError, TypeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "Invalid prototype data", str(exc))
+            return
+        self.accept()
+
+
 class HillChartWorkspace(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.datasets = {}
         self.calibration = None
+        self.prototype_data = None
         self.calibration_dialog = None
         self.setObjectName("HillChartWorkspace")
         layout = QtWidgets.QVBoxLayout(self)
@@ -55,6 +120,9 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.calibrate_button.setEnabled(False)
         self.calibrate_button.clicked.connect(self.open_calibration)
         controls.addWidget(self.calibrate_button)
+        self.prototype_button = QtWidgets.QPushButton("Prototype data")
+        self.prototype_button.clicked.connect(self.open_prototype_data)
+        controls.addWidget(self.prototype_button)
         self.summary = QtWidgets.QLabel("No SVG datasets loaded")
         self.summary.setWordWrap(True)
         controls.addWidget(self.summary)
@@ -72,8 +140,15 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.view_toggle = QtWidgets.QPushButton("3D View")
         self.view_toggle.clicked.connect(self._toggle_view)
         toolbar.addWidget(self.view_toggle)
+        self.prototype_check = QtWidgets.QCheckBox("Prototype")
+        self.prototype_check.toggled.connect(self._prototype_changed)
+        toolbar.addWidget(self.prototype_check)
         toolbar.addStretch()
         plot_layout.addLayout(toolbar)
+        self.prototype_note = QtWidgets.QLabel()
+        self.prototype_note.setWordWrap(True)
+        self.prototype_note.hide()
+        plot_layout.addWidget(self.prototype_note)
         self.group_panel = QtWidgets.QWidget()
         self.group_layout = QtWidgets.QVBoxLayout(self.group_panel)
         self.group_layout.setContentsMargins(4, 0, 4, 0)
@@ -131,7 +206,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
             except Exception as exc:
                 errors.append(f"{Path(filename).name}: {exc}")
         self._update_summary()
-        self._refresh_data_table()
+        self._prototype_changed()
         self._rebuild_3d_groups()
         if self.datasets:
             self.plot.autoRange()
@@ -224,7 +299,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
     def _visibility_changed(self, item, column):
         # Qt auto-tristate propagates group/file check states to their leaves.
         if hasattr(item, "plot_item"):
-            item.plot_item.setVisible(item.checkState(0) == QtCore.Qt.Checked)
+            item.plot_item.setVisible(item.checkState(0) == QtCore.Qt.Checked and not self._prototype_blocker())
             if self.calibration_dialog is not None:
                 self.snap_marker.setData([], [])
             self._refresh_3d()
@@ -271,8 +346,9 @@ class HillChartWorkspace(QtWidgets.QWidget):
             parameter = item.parent().group.name
             if parameter not in parameters:
                 parameters.append(parameter)
-            entries.append((parameter, value, self._display_points(curve.points)))
-        axes = ['SVG X', 'SVG Y'] if self.calibration is None else ['N11', 'Q11']
+            if not self._prototype_blocker():
+                entries.append((parameter, self._display_value(parameter, value), self._display_points(curve.points)))
+        axes = list(self._axis_names())
         headers = (parameters or ['Parameter']) + ['Row'] + axes
         table = self.data_table
         table.setUpdatesEnabled(False)
@@ -294,8 +370,64 @@ class HillChartWorkspace(QtWidgets.QWidget):
         finally:
             table.setUpdatesEnabled(True)
 
+    def _prototype_blocker(self):
+        if not self.prototype_check.isChecked():
+            return ""
+        if self.prototype_data is None:
+            return "Enter prototype data using the Prototype data button."
+        if self.calibration is None:
+            return "Calibrate the model chart before displaying prototype data."
+        return ""
+
+    def _axis_names(self):
+        if self.prototype_check.isChecked():
+            return ("Q [m³/s]", "Hn [m]")
+        return ("SVG X", "SVG Y") if self.calibration is None else ("N11", "Q11")
+
+    def _display_value(self, parameter, value):
+        name = "".join(ch for ch in parameter.casefold() if ch.isalnum())
+        if self.prototype_check.isChecked() and self.prototype_data is not None and name in ("a0", "a0mm"):
+            return float(np.polynomial.polynomial.polyval(value, self.prototype_data["a0_coefficients"]))
+        return value
+
     def _display_points(self, points):
-        return points if self.calibration is None else self.calibration.transform(points)
+        if not self.prototype_check.isChecked():
+            return points if self.calibration is None else self.calibration.transform(points)
+        if self._prototype_blocker():
+            return np.empty((0, 2), dtype=float)
+        xy = self.calibration.transform(points)
+        n11, q11 = xy[..., 0], xy[..., 1]
+        d, n = self.prototype_data["D"], self.prototype_data["n"]
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            h = np.where(n11 > 0, (d*n/n11)**2, np.nan)
+            q = q11*d**2*np.sqrt(h)
+        valid = np.isfinite(h) & np.isfinite(q)
+        return np.stack((np.where(valid, q, np.nan), np.where(valid, h, np.nan)), axis=-1)
+
+    def open_prototype_data(self):
+        dialog = PrototypeDialog(self, self.prototype_data)
+        if dialog.exec() == QtWidgets.QDialog.Accepted:
+            self.prototype_data = dialog.data
+            self._prototype_changed()
+
+    def _prototype_changed(self, *_):
+        blocker = self._prototype_blocker()
+        self.prototype_note.setText(blocker)
+        self.prototype_note.setVisible(bool(blocker))
+        for _, item in self._tree_nodes():
+            if hasattr(item, "plot_item"):
+                points = self._display_points(item.curve.points)
+                item.plot_item.setData(points[:, 0], points[:, 1], connect="finite")
+                item.plot_item.setVisible(not blocker and item.checkState(0) == QtCore.Qt.Checked)
+        x, y = self._axis_names()
+        self.plot.setLabel("bottom", x)
+        self.plot.setLabel("left", y)
+        raw = self.calibration is None and not self.prototype_check.isChecked()
+        self.plot.setAspectLocked(raw)
+        self.plot.invertY(raw)
+        self.plot.autoRange()
+        self._refresh_data_table()
+        self._refresh_3d(reset_camera=True)
 
     def open_calibration(self):
         if not self.datasets:
@@ -303,6 +435,9 @@ class HillChartWorkspace(QtWidgets.QWidget):
         if self.calibration_dialog is not None:
             self.calibration_dialog.raise_()
             return
+        self.prototype_check.setChecked(False)
+        self.prototype_check.setEnabled(False)
+        self.prototype_button.setEnabled(False)
         self._set_view_mode(False)
         self.view_toggle.setEnabled(False)
         dialog = CalibrationDialog(self, self.calibration)
@@ -430,6 +565,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.open_project_button.setEnabled(True)
         self.save_project_button.setEnabled(True)
         self.view_toggle.setEnabled(True)
+        self.prototype_check.setEnabled(True)
+        self.prototype_button.setEnabled(True)
         dialog.deleteLater()
 
 
@@ -476,7 +613,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         group = next((node for address, node in self._tree_nodes()
                       if address == self.group_3d_key and hasattr(node, "group")), None)
         curves = []
-        if group is not None:
+        if group is not None and not self._prototype_blocker():
             for i in range(group.childCount()):
                 leaf = group.child(i)
                 curve = leaf.curve
@@ -484,13 +621,19 @@ class HillChartWorkspace(QtWidgets.QWidget):
                 if value is None or curve.value is None or leaf.checkState(0) != QtCore.Qt.Checked:
                     continue
                 xy = self._display_points(curve.points)
+                value = self._display_value(group.group.name, value)
                 xyz = np.column_stack((xy, np.full(len(xy), value)))
-                if len(xyz) >= 2 and np.isfinite(xyz).all():
-                    curves.append((xyz, curve.color))
-        axes = ("SVG X", "SVG Y") if self.calibration is None else ("N11", "Q11")
+                valid = np.isfinite(xyz).all(axis=1)
+                for segment in np.split(xyz, np.flatnonzero(~valid)):
+                    segment = segment[np.isfinite(segment).all(axis=1)]
+                    if len(segment) >= 2:
+                        curves.append((segment, curve.color))
+        axes = self._axis_names()
         self.view_3d.set_curves(curves, (*axes, group.group.name if group is not None else "Parameter"),
                                 reset_camera=reset_camera)
-        if group is None:
+        if self._prototype_blocker():
+            message = self._prototype_blocker()
+        elif group is None:
             message = "Select one group above to display its 3D curves."
         elif not curves:
             message = "No visible curves with assigned numeric values in this group."
@@ -513,6 +656,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         view = self.plot.getViewBox()
         return {
             "datasets": [encode_dataset(d) for d in self.datasets.values()],
+            "prototype_data": self.prototype_data,
+            "prototype_view": self.prototype_check.isChecked(),
             "view_3d": self.plot_stack.currentIndex() == 1,
             "group_3d": list(self.group_3d_key) if self.group_3d_key is not None else None,
             "characteristic": self.window().characteristic_project_payload(),
@@ -552,6 +697,9 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.window().statusBar().showMessage(f"TCEditor project saved: {filename}", 5000)
 
     def _validate_project(self, data, datasets):
+        validate_prototype(data.get("prototype_data"))
+        if type(data.get("prototype_view", False)) is not bool:
+            raise ValueError("Invalid prototype view state")
         cal = data["calibration"]
         calibration = None if cal is None else TwoPointCalibration(cal["source"], cal["target"])
         tolerance = float(data["tolerance"])
@@ -601,6 +749,10 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.plot.clear()
         self.datasets.clear()
         self.calibration = calibration
+        self.prototype_data = validate_prototype(data.get("prototype_data"))
+        self.prototype_check.blockSignals(True)
+        self.prototype_check.setChecked(bool(data.get("prototype_view", False)))
+        self.prototype_check.blockSignals(False)
         self.tolerance.setValue(float(data["tolerance"]))
         for dataset in datasets:
             self._add_dataset(dataset)
@@ -620,11 +772,13 @@ class HillChartWorkspace(QtWidgets.QWidget):
             self.tree.blockSignals(False)
         self._selection_changed()
         self._update_summary()
+        self._prototype_changed()
         sizes = data["splitter_sizes"]
         self.splitter.setSizes(sizes if len(sizes) == 3 else [*sizes, 330])
         view = self.plot.getViewBox()
-        self.plot.setLabel("bottom", "SVG X" if calibration is None else "N11")
-        self.plot.setLabel("left", "SVG Y" if calibration is None else "Q11")
+        x, y = self._axis_names()
+        self.plot.setLabel("bottom", x)
+        self.plot.setLabel("left", y)
         view.invertX(data["invert_x"])
         view.invertY(data["invert_y"])
         aspect = data["aspect_locked"]
