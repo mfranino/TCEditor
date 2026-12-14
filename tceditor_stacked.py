@@ -17,6 +17,7 @@ from qtpy import QtCore, QtWidgets
 from tceditor_3d import _require_pyqtgraph_014
 from tceditor_multifile import KIND, PATH, GROUP, MultiFileCharacteristicWindow
 from tceditor_vis import parse_vis_file
+from tceditor_hillchart import HillChartWorkspace
 
 VERSION_BASE_COMMIT = "7ef877635ddfafaf472b15dfdc5f40f0a1eb18c8"
 VIS_KIND = "vis_file"
@@ -123,7 +124,7 @@ class StackedCharacteristicWindow(MultiFileCharacteristicWindow):
         self.workspace_tabs.setObjectName("WorkspaceTabs")
         characteristic_workspace = self.takeCentralWidget()
         self.workspace_tabs.addTab(characteristic_workspace, "Characteristic")
-        self.hillchart_tab = QtWidgets.QWidget()
+        self.hillchart_tab = HillChartWorkspace()
         self.hillchart_tab.setObjectName("HillChartWorkspace")
         self.workspace_tabs.addTab(self.hillchart_tab, "HillChart")
         self.workspace_tabs.setCurrentIndex(0)
