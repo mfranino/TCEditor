@@ -36,6 +36,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setHeaderLabels(["Datasets / Groups / Curves"])
         self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_context_menu)
         controls.addWidget(self.tree, 1)
         self.calibrate_button = QtWidgets.QPushButton("Calibrate")
         self.calibrate_button.setEnabled(False)
@@ -97,6 +99,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         pending = []
         for group in dataset.groups:
             node = QtWidgets.QTreeWidgetItem(parent, [f"{group.name} ({len(group.curves)})"])
+            node.group = group
             node.setFlags(node.flags() | QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsAutoTristate)
             for curve in group.curves:
                 leaf = QtWidgets.QTreeWidgetItem(node, [curve.name])
@@ -126,6 +129,34 @@ class HillChartWorkspace(QtWidgets.QWidget):
             raise
         finally:
             self.tree.blockSignals(False)
+
+    def _tree_context_menu(self, position):
+        item = self.tree.itemAt(position)
+        if item is None or not (hasattr(item, "curve") or hasattr(item, "group")):
+            return
+        menu = QtWidgets.QMenu(self.tree)
+        rename = menu.addAction("Rename")
+        if menu.exec(self.tree.viewport().mapToGlobal(position)) == rename:
+            self._rename_tree_item(item)
+
+    def _rename_tree_item(self, item):
+        is_curve = hasattr(item, "curve")
+        model = item.curve if is_curve else item.group
+        name, accepted = QtWidgets.QInputDialog.getText(
+            self, "Rename curve" if is_curve else "Rename group",
+            "Name:", QtWidgets.QLineEdit.Normal, model.name)
+        if not accepted:
+            return
+        name = name.strip()
+        if not name or name == model.name:
+            return
+        model.name = name
+        # A display name is not an identifier; retain the original SVG IDs.
+        previous = self.tree.blockSignals(True)
+        try:
+            item.setText(0, name if is_curve else f"{name} ({len(model.curves)})")
+        finally:
+            self.tree.blockSignals(previous)
 
     def _visibility_changed(self, item, column):
         # Qt auto-tristate propagates group/file check states to their leaves.
