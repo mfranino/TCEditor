@@ -15,6 +15,7 @@ import pyqtgraph as pg
 from qtpy import QtCore, QtWidgets
 
 from tceditor_3d import _require_pyqtgraph_014
+from tceditor_opengl import configure_opengl
 from tceditor_multifile import KIND, PATH, GROUP, MultiFileCharacteristicWindow
 from tceditor_vis import parse_vis_file
 from tceditor_hillchart import HillChartWorkspace
@@ -458,6 +459,7 @@ class StackedCharacteristicWindow(MultiFileCharacteristicWindow):
 
 def main() -> int:
     _require_pyqtgraph_014()
+    configure_opengl()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     pg.setConfigOptions(antialias=True)
     window = StackedCharacteristicWindow()
