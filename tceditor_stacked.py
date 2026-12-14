@@ -18,6 +18,7 @@ from tceditor_3d import _require_pyqtgraph_014
 from tceditor_multifile import KIND, PATH, GROUP, MultiFileCharacteristicWindow
 from tceditor_vis import parse_vis_file
 from tceditor_hillchart import HillChartWorkspace
+from characteristic_project import encode_characteristic, decode_characteristic, encode_vis, decode_vis
 
 VERSION_BASE_COMMIT = "7ef877635ddfafaf472b15dfdc5f40f0a1eb18c8"
 VIS_KIND = "vis_file"
@@ -134,6 +135,10 @@ class StackedCharacteristicWindow(MultiFileCharacteristicWindow):
         self.vis_action.triggered.connect(self.import_vis_files)
         file_menu = self.menuBar().actions()[0].menu()
         file_menu.insertAction(self.save_action, self.vis_action)
+        self.open_project_action = file_menu.addAction("Open Project...")
+        self.save_project_action = file_menu.addAction("Save Project...")
+        self.open_project_action.triggered.connect(self.hillchart_tab.open_project)
+        self.save_project_action.triggered.connect(self.hillchart_tab.save_project)
 
         self.app_version, self.app_revision = build_version()
         self.version_label = QtWidgets.QLabel(
@@ -347,6 +352,108 @@ class StackedCharacteristicWindow(MultiFileCharacteristicWindow):
         super()._remove_file(path)
         if hasattr(self, "app_version"):
             self._apply_version_title()
+
+
+    def characteristic_project_payload(self):
+        return {
+            "files": [{"key": k, "data": encode_characteristic(v)} for k,v in self.files.items()],
+            "vis": [{"key": k, "data": encode_vis(v)} for k,v in self.vis_files.items()],
+            "active_path": self.active_path,
+            "x_axis": self.x_axis_combo.currentText(),
+            "channels": sorted(self._selected_channels()),
+            "selected": [[n.data(0, KIND), n.data(0, PATH), n.data(0, GROUP)]
+                         for n in self.file_tree.selectedItems()],
+            "expanded": [self.file_tree.topLevelItem(i).data(0, PATH)
+                         for i in range(self.file_tree.topLevelItemCount())
+                         if self.file_tree.topLevelItem(i).isExpanded()],
+            "control_sizes": self.control_splitter.sizes(),
+            "main_sizes": self.workspace_tabs.widget(0).sizes(),
+            "left_range": self.plot_item.vb.viewRange(),
+            "right_range": self.right_view.viewRange(),
+            "active_tab": self.workspace_tabs.currentIndex(),
+        }
+
+    def validate_characteristic_project(self, state):
+        if state is None:
+            return {}, {}
+        files = {entry["key"]: decode_characteristic(entry["data"]) for entry in state["files"]}
+        vis = {entry["key"]: decode_vis(entry["data"]) for entry in state["vis"]}
+        if len(files) != len(state["files"]) or len(vis) != len(state["vis"]):
+            raise ValueError("Duplicate characteristic or VIS dataset keys")
+        if state["active_path"] not in files and (state["active_path"] is not None or files):
+            raise ValueError("Invalid active characteristic file")
+        for key in ("left_range", "right_range"):
+            ranges = np.asarray(state[key], dtype=float)
+            if ranges.shape != (2, 2) or not np.isfinite(ranges).all() or np.any(ranges[:,1] <= ranges[:,0]):
+                raise ValueError("Invalid characteristic plot range")
+        for key, length in (("control_sizes", 3), ("main_sizes", 3)):
+            if len(state[key]) != length or any(type(v) is not int or v < 0 for v in state[key]):
+                raise ValueError("Invalid characteristic splitter settings")
+        if state["active_tab"] not in (0, 1):
+            raise ValueError("Invalid active workspace")
+        if not isinstance(state["x_axis"], str) or not all(isinstance(v, str) for v in state["channels"]):
+            raise ValueError("Invalid characteristic channel settings")
+        for selection in state["selected"]:
+            if len(selection) != 3:
+                raise ValueError("Invalid characteristic selection")
+        return files, vis
+
+    def restore_characteristic_project(self, state):
+        files, vis = self.validate_characteristic_project(state)
+        for window in list(self.surface_windows.values()):
+            window.close()
+        self.surface_windows.clear()
+        self.clear_plot()
+        self.active_path = None
+        self.data = None
+        self.files = files
+        self.vis_files = vis
+        self.history = {key: ([], []) for key in files}
+        self.undo_stack, self.redo_stack = [], []
+        self.active_drag_original = None
+        self._global_channels_initialized = False
+        for widget in (self.file_tree, self.group_list, self.channel_list, self.x_axis_combo, self.metadata_view):
+            previous = widget.blockSignals(True)
+            widget.clear()
+            widget.blockSignals(previous)
+        self.update_undo_action()
+        self.save_action.setEnabled(False)
+        self.populate_data_table()
+        self._rebuild_tree()
+        if files:
+            self._activate(state["active_path"])
+        elif vis:
+            self.x_axis_combo.addItem("N11")
+            item = QtWidgets.QListWidgetItem("Q11")
+            item.setData(QtCore.Qt.UserRole, "Q11")
+            self.channel_list.addItem(item)
+        if state is not None:
+            for widget in (self.file_tree, self.channel_list, self.x_axis_combo):
+                widget.blockSignals(True)
+            try:
+                self.x_axis_combo.setCurrentText(state["x_axis"])
+                for i in range(self.channel_list.count()):
+                    item = self.channel_list.item(i)
+                    item.setSelected(item.data(QtCore.Qt.UserRole) in state["channels"])
+                selected = {tuple(v) for v in state["selected"]}
+                iterator = QtWidgets.QTreeWidgetItemIterator(self.file_tree)
+                while iterator.value():
+                    item = iterator.value()
+                    item.setSelected((item.data(0, KIND), item.data(0, PATH), item.data(0, GROUP)) in selected)
+                    if item.parent() is None:
+                        item.setExpanded(item.data(0, PATH) in state["expanded"])
+                    iterator += 1
+            finally:
+                for widget in (self.file_tree, self.channel_list, self.x_axis_combo):
+                    widget.blockSignals(False)
+            self.control_splitter.setSizes(state["control_sizes"])
+            self.workspace_tabs.widget(0).setSizes(state["main_sizes"])
+        self.refresh_plot()
+        if state is not None:
+            self.plot_item.vb.setRange(xRange=state["left_range"][0], yRange=state["left_range"][1], padding=0)
+            self.right_view.setRange(xRange=state["right_range"][0], yRange=state["right_range"][1], padding=0)
+            self.workspace_tabs.setCurrentIndex(state["active_tab"])
+        self._apply_version_title()
 
 
 def main() -> int:
