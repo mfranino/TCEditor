@@ -136,11 +136,58 @@ def path_points(data, tolerance=0.25):
     return result
 
 
+_TRANSFORM = re.compile(r"([A-Za-z]+)\s*\(([^()]*)\)")
+_TRANSFORM_NUMBER = re.compile(_NUMBER)
+
+
+def svg_transform(data):
+    """Return a homogeneous matrix for an SVG transform list."""
+    matrix = np.eye(3)
+    end = 0
+    for match in _TRANSFORM.finditer(data):
+        if data[end:match.start()].strip(" ,\t\r\n"):
+            raise ValueError("Invalid SVG transform syntax")
+        end = match.end()
+        name, args = match.groups()
+        if _TRANSFORM_NUMBER.sub("", args).strip(" ,\t\r\n"):
+            raise ValueError("Invalid SVG transform arguments")
+        v = [float(t) for t in _TRANSFORM_NUMBER.findall(args)]
+        if not np.isfinite(v).all():
+            raise ValueError("Non-finite SVG transform")
+        m = np.eye(3)
+        if name == "matrix" and len(v) == 6:
+            a, b, c, d, e, f = v
+            m = np.array([[a, c, e], [b, d, f], [0., 0., 1.]])
+        elif name == "translate" and len(v) in (1, 2):
+            m[:2, 2] = (v[0], v[1] if len(v) == 2 else 0)
+        elif name == "scale" and len(v) in (1, 2):
+            m[0, 0], m[1, 1] = v[0], v[-1]
+        elif name == "rotate" and len(v) in (1, 3):
+            a = np.deg2rad(v[0])
+            c, s = np.cos(a), np.sin(a)
+            m[:2, :2] = [[c, -s], [s, c]]
+            if len(v) == 3:
+                center = np.asarray(v[1:])
+                m[:2, 2] = center - m[:2, :2] @ center
+        elif name in ("skewX", "skewY") and len(v) == 1:
+            i, j = (0, 1) if name == "skewX" else (1, 0)
+            m[i, j] = np.tan(np.deg2rad(v[0]))
+        else:
+            raise ValueError(f"Unsupported or invalid SVG transform: {name}")
+        matrix = matrix @ m
+        if not np.isfinite(matrix).all():
+            raise ValueError("Non-finite SVG transform matrix")
+    if data[end:].strip(" ,\t\r\n"):
+        raise ValueError("Invalid SVG transform syntax")
+    return matrix
+
+
 def import_svg(filename, tolerance=0.25):
     """Read groups and stroked paths, keeping source coordinates and IDs.
 
     Background rectangles and non-linework decorations are not imported.
-    SVG transforms and unsupported path commands are rejected explicitly.
+    Affine transforms are applied cumulatively; unsupported path commands
+    are rejected explicitly.
     """
     if not np.isfinite(tolerance) or tolerance <= 0:
         raise ValueError("Tolerance must be finite and positive")
@@ -158,12 +205,13 @@ def import_svg(filename, tolerance=0.25):
         return next((v.strip() for k, v in style.items() if k.strip() == "stroke"),
                     el.get("stroke", inherited))
 
-    def visit(el, group, color):
+    def visit(el, group, color, parent_matrix):
         kind = tag(el)
         if kind in {"defs", "metadata", "title", "desc", "clipPath", "mask"}:
             return
-        if el.get("transform"):
-            raise ValueError("SVG transforms are not supported in this import version")
+        matrix = parent_matrix @ svg_transform(el.get("transform", ""))
+        if not np.isfinite(matrix).all():
+            raise ValueError("Non-finite cumulative SVG transform")
         color = stroke(el, color)
         if kind == "g":
             gid = el.get("id", f"group-{len(groups)+1}")
@@ -177,7 +225,13 @@ def import_svg(filename, tolerance=0.25):
                     group = HillChartGroup("ungrouped", "Ungrouped", color, [])
                     groups.append(group)
             base = el.get("id", f"{group.id}-{len(group.curves)+1:02d}")
-            for index, (points, closed) in enumerate(path_points(el.get("d", ""), tolerance)):
+            # Bound subdivision error in final SVG coordinates, even under shear.
+            scale = np.linalg.norm(matrix[:2, :2], ord=2)
+            local_tolerance = tolerance / max(scale, 1e-12)
+            for index, (points, closed) in enumerate(path_points(el.get("d", ""), local_tolerance)):
+                points = points @ matrix[:2, :2].T + matrix[:2, 2]
+                if not np.isfinite(points).all():
+                    raise ValueError("Non-finite transformed SVG coordinates")
                 cid = base if index == 0 else f"{base}-{index+1}"
                 original = cid
                 n = 2
@@ -187,9 +241,9 @@ def import_svg(filename, tolerance=0.25):
                 used_ids.add(cid)
                 group.curves.append(HillChartCurve(cid, cid, group.id, color, points, closed))
         for child in el:
-            visit(child, group, color)
+            visit(child, group, color, matrix)
 
-    visit(root, None, "none")
+    visit(root, None, "none", np.eye(3))
     groups = [g for g in groups if g.curves]
     if not groups:
         raise ValueError("No supported stroked SVG paths found")
