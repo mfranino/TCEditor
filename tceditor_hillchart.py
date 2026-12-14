@@ -5,7 +5,7 @@ import numpy as np
 import pyqtgraph as pg
 from qtpy import QtCore, QtWidgets
 
-from hillchart_svg import import_svg
+from hillchart_svg import import_svg, HillChartCurve
 from hillchart_3d import HillChart3DView
 from hillchart_project import encode_dataset, save_project, load_project
 from hillchart_calibration import CalibrationDialog, TwoPointCalibration
@@ -140,7 +140,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         controls.addLayout(row)
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setHeaderLabels(["Datasets / Groups / Curves"])
-        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_context_menu)
         controls.addWidget(self.tree, 1)
@@ -294,14 +294,117 @@ class HillChartWorkspace(QtWidgets.QWidget):
         if item is None or not (hasattr(item, "curve") or hasattr(item, "group")):
             return
         menu = QtWidgets.QMenu(self.tree)
+        if not item.isSelected():
+            self.tree.clearSelection()
+            item.setSelected(True)
+        selected = self.tree.selectedItems()
         rename = menu.addAction("Rename")
+        rename.setEnabled(len(selected) == 1)
+        merge = menu.addAction("Merge")
+        merge.setEnabled(self.calibration_dialog is None and self._can_merge(selected))
         delete = menu.addAction("Delete")
-        delete.setEnabled(self.calibration_dialog is None)
+        delete.setEnabled(self.calibration_dialog is None and len(selected) == 1)
         action = menu.exec(self.tree.viewport().mapToGlobal(position))
         if action == rename:
             self._rename_tree_item(item)
         elif action == delete:
             self._delete_tree_item(item)
+        elif action == merge:
+            self._merge_tree_items(selected)
+
+    @staticmethod
+    def _can_merge(items):
+        return (len(items) >= 2 and all(hasattr(item, "curve") for item in items)
+                and all(item.parent() is items[0].parent() for item in items)
+                and all(not item.curve.closed for item in items))
+
+    @staticmethod
+    def _join_paths(paths):
+        """Join closest endpoints, reversing segments when necessary."""
+        chains = [np.asarray(p, dtype=float).copy() for p in paths]
+        max_gap = 0.0
+        while len(chains) > 1:
+            best = None
+            for i, a in enumerate(chains):
+                for j in range(i + 1, len(chains)):
+                    b = chains[j]
+                    for reverse_a in (False, True):
+                        for reverse_b in (False, True):
+                            gap = float(np.linalg.norm(a[0 if reverse_a else -1] -
+                                                       b[-1 if reverse_b else 0]))
+                            candidate = (gap, i, j, reverse_a, reverse_b)
+                            if best is None or candidate < best:
+                                best = candidate
+            gap, i, j, ra, rb = best
+            a, b = chains[i], chains[j]
+            a = a[::-1] if ra else a
+            b = b[::-1] if rb else b
+            chains[i] = np.concatenate((a, b[1:] if gap == 0 else b))
+            del chains[j]
+            max_gap = max(max_gap, gap)
+        return chains[0], max_gap
+
+    def _merge_tree_items(self, items):
+        if self.calibration_dialog is not None or not self._can_merge(items):
+            return
+        group_node = items[0].parent()
+        group = group_node.group
+        items = sorted(items, key=group_node.indexOfChild)
+        indices = [group_node.indexOfChild(item) for item in items]
+        first = items[0].curve
+        points, gap = self._join_paths([item.curve.points for item in items])
+        default_name = first.name if all(item.curve.name == first.name for item in items) else "Merged path"
+        name, accepted = QtWidgets.QInputDialog.getText(
+            self, "Merge paths", "Name of merged path:", QtWidgets.QLineEdit.Normal, default_name)
+        if not accepted or not name.strip():
+            return
+        name = name.strip()
+        if gap > self.tolerance.value():
+            if QtWidgets.QMessageBox.question(
+                    self, "Merge paths",
+                    f"Largest endpoint gap: {gap:.6g} SVG units. "
+                    "Connect gaps with straight lines?",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+                return
+        existing_ids = {node.curve.id for _, node in self._tree_nodes() if hasattr(node, "curve")}
+        base = first.id + "-merged"
+        cid, suffix = base, 2
+        while cid in existing_ids:
+            cid = f"{base}-{suffix}"
+            suffix += 1
+        value = self._numeric_line_name(name)
+        curve = HillChartCurve(cid, name, group.id, first.color, points,
+                               bool(np.array_equal(points[0], points[-1])),
+                               group.name if value is not None else None, value)
+        xy = self._display_points(points)
+        plot_item = pg.PlotDataItem(xy[:, 0], xy[:, 1],
+                                   pen=pg.mkPen(curve.color, width=1.5), connect="finite")
+        leaf = QtWidgets.QTreeWidgetItem([name])
+        leaf.curve, leaf.plot_item = curve, plot_item
+        leaf.setFlags(leaf.flags() | QtCore.Qt.ItemIsUserCheckable)
+        visible = any(item.checkState(0) == QtCore.Qt.Checked for item in items)
+        leaf.setCheckState(0, QtCore.Qt.Checked if visible else QtCore.Qt.Unchecked)
+        leaf.setToolTip(0, f"{len(points)} points | {curve.color}")
+        previous = self.tree.blockSignals(True)
+        try:
+            self.plot.addItem(plot_item)
+            plot_item.setVisible(visible and not self._prototype_blocker())
+            for index in reversed(indices):
+                self.plot.removeItem(group_node.child(index).plot_item)
+                group_node.takeChild(index)
+                del group.curves[index]
+            group.curves.insert(indices[0], curve)
+            group_node.insertChild(indices[0], leaf)
+            group_node.setText(0, f"{group.name} ({len(group.curves)})")
+            self.tree.clearSelection()
+            self.tree.setCurrentItem(leaf)
+            leaf.setSelected(True)
+        finally:
+            self.tree.blockSignals(previous)
+        self._selection_changed()
+        self._update_summary()
+        self._rebuild_3d_groups()
 
     def _delete_tree_item(self, item):
         if self.calibration_dialog is not None:
@@ -388,12 +491,12 @@ class HillChartWorkspace(QtWidgets.QWidget):
 
     def _selection_changed(self):
         selected = self.tree.selectedItems()
-        chosen = selected[0] if selected else None
+        chosen = selected
         iterator = QtWidgets.QTreeWidgetItemIterator(self.tree)
         while iterator.value():
             item = iterator.value()
             if hasattr(item, "plot_item"):
-                active = item is chosen
+                active = item in chosen
                 item.plot_item.setPen(pg.mkPen(item.curve.color, width=3 if active else 1.5))
                 item.plot_item.setZValue(1 if active else 0)
             iterator += 1
@@ -413,13 +516,13 @@ class HillChartWorkspace(QtWidgets.QWidget):
         selected = self.tree.selectedItems()
         # A selected line limits the table to that line; a group or dataset
         # includes its descendants. No selection shows all assigned curves.
-        scope = selected[0] if selected else None
+        scope = selected
         entries = []
         parameters = []
         for address, item in self._tree_nodes():
             if not hasattr(item, 'curve'):
                 continue
-            if scope is not None and scope not in (item, item.parent(), item.parent().parent()):
+            if scope and not any(node in scope for node in (item, item.parent(), item.parent().parent())):
                 continue
             curve = item.curve
             value = self._numeric_line_name(curve.name)
@@ -846,7 +949,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
             if any(type(state[key]) is not bool for key in ("visible", "expanded", "selected")):
                 raise ValueError("Invalid tree state")
             states[address] = state
-        if set(states) != expected or sum(s["selected"] for s in states.values()) > 1:
+        if set(states) != expected:
             raise ValueError("Incomplete or invalid tree state")
         return calibration, states
 
@@ -876,8 +979,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
                     node.plot_item.setVisible(state["visible"])
                 node.setExpanded(state["expanded"])
                 node.setSelected(state["selected"])
-                if state["selected"]:
-                    self.tree.setCurrentItem(node)
+
         finally:
             self.tree.blockSignals(False)
         self._selection_changed()
