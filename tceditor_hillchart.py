@@ -6,6 +6,7 @@ import pyqtgraph as pg
 from qtpy import QtCore, QtWidgets
 
 from hillchart_svg import import_svg
+from hillchart_project import encode_dataset, save_project, load_project
 from hillchart_calibration import CalibrationDialog, TwoPointCalibration
 
 
@@ -19,11 +20,21 @@ class HillChartWorkspace(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.splitter = splitter
+        self.project_path = None
         layout.addWidget(splitter)
         sidebar = QtWidgets.QWidget()
         controls = QtWidgets.QVBoxLayout(sidebar)
         self.import_button = QtWidgets.QPushButton("Import SVG...")
         self.import_button.clicked.connect(self.choose_svg)
+        project_row = QtWidgets.QHBoxLayout()
+        self.open_project_button = QtWidgets.QPushButton("Open Project...")
+        self.save_project_button = QtWidgets.QPushButton("Save Project...")
+        self.open_project_button.clicked.connect(self.open_project)
+        self.save_project_button.clicked.connect(self.save_project)
+        project_row.addWidget(self.open_project_button)
+        project_row.addWidget(self.save_project_button)
+        controls.addLayout(project_row)
         controls.addWidget(self.import_button)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Bezier tolerance [SVG units]"))
@@ -81,15 +92,18 @@ class HillChartWorkspace(QtWidgets.QWidget):
                 self.datasets[key] = dataset
             except Exception as exc:
                 errors.append(f"{Path(filename).name}: {exc}")
+        self._update_summary()
+        if self.datasets:
+            self.plot.autoRange()
+        if errors:
+            QtWidgets.QMessageBox.warning(self, "SVG import errors", "\n".join(errors))
+
+    def _update_summary(self):
         self.calibrate_button.setEnabled(bool(self.datasets))
         total_groups = sum(len(d.groups) for d in self.datasets.values())
         total_curves = sum(len(g.curves) for d in self.datasets.values() for g in d.groups)
         self.summary.setText(
             f"{len(self.datasets)} datasets | {total_groups} groups | {total_curves} curves")
-        if self.datasets:
-            self.plot.autoRange()
-        if errors:
-            QtWidgets.QMessageBox.warning(self, "SVG import errors", "\n".join(errors))
 
     def _add_dataset(self, dataset):
         # Build items and curves before publishing them in the tree.
@@ -190,6 +204,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         dialog = CalibrationDialog(self, self.calibration)
         self.calibration_dialog = dialog
         self.import_button.setEnabled(False)
+        self.open_project_button.setEnabled(False)
+        self.save_project_button.setEnabled(False)
         self.marker = pg.ScatterPlotItem(size=12, symbol="+", pen=pg.mkPen("k", width=2))
         self.marker.setZValue(100)
         self.plot.addItem(self.marker, ignoreBounds=True)
@@ -305,4 +321,170 @@ class HillChartWorkspace(QtWidgets.QWidget):
         dialog = self.calibration_dialog
         self.calibration_dialog = None
         self.import_button.setEnabled(True)
+        self.open_project_button.setEnabled(True)
+        self.save_project_button.setEnabled(True)
         dialog.deleteLater()
+
+
+    def _tree_nodes(self):
+        """Stable positional addresses within the serialized dataset order."""
+        for i in range(self.tree.topLevelItemCount()):
+            root = self.tree.topLevelItem(i)
+            yield (i,), root
+            for j in range(root.childCount()):
+                group = root.child(j)
+                yield (i, j), group
+                for k in range(group.childCount()):
+                    yield (i, j, k), group.child(k)
+
+    def _project_payload(self):
+        view = self.plot.getViewBox()
+        return {
+            "datasets": [encode_dataset(d) for d in self.datasets.values()],
+            "calibration": None if self.calibration is None else {
+                "source": self.calibration.source.tolist(),
+                "target": self.calibration.target.tolist()},
+            "tolerance": self.tolerance.value(),
+            "splitter_sizes": self.splitter.sizes(),
+            "view_range": view.viewRange(),
+            "aspect_locked": view.state["aspectLocked"],
+            "invert_x": view.state["xInverted"],
+            "invert_y": view.state["yInverted"],
+            "auto_range": view.autoRangeEnabled(),
+            "tree": [{"path": list(address),
+                      "expanded": node.isExpanded(),
+                      "selected": node.isSelected(),
+                      "visible": node.checkState(0) == QtCore.Qt.Checked}
+                     for address, node in self._tree_nodes()]
+        }
+
+    def save_project(self):
+        if self.calibration_dialog is not None:
+            return
+        filename, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save HillChart project", self.project_path or "HillChart.hcp",
+            "HillChart projects (*.hcp);;All files (*.*)")
+        if not filename:
+            return
+        if not filename.lower().endswith(".hcp"):
+            filename += ".hcp"
+        try:
+            save_project(filename, self._project_payload())
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Save project failed", str(exc))
+            return
+        self.project_path = filename
+        self.window().statusBar().showMessage(f"HillChart project saved: {filename}", 5000)
+
+    def _validate_project(self, data, datasets):
+        cal = data["calibration"]
+        calibration = None if cal is None else TwoPointCalibration(cal["source"], cal["target"])
+        tolerance = float(data["tolerance"])
+        if not np.isfinite(tolerance) or not self.tolerance.minimum() <= tolerance <= self.tolerance.maximum():
+            raise ValueError("Invalid import tolerance")
+        ranges = np.asarray(data["view_range"], dtype=float)
+        if ranges.shape != (2, 2) or not np.isfinite(ranges).all() or np.any(ranges[:, 1] <= ranges[:, 0]):
+            raise ValueError("Invalid plot range")
+        sizes = data["splitter_sizes"]
+        if len(sizes) != 2 or any(type(s) is not int or s < 0 for s in sizes):
+            raise ValueError("Invalid splitter sizes")
+        aspect = data["aspect_locked"]
+        if aspect is not False and (not isinstance(aspect, (int, float)) or not np.isfinite(aspect) or aspect <= 0):
+            raise ValueError("Invalid plot aspect ratio")
+        for key in ("invert_x", "invert_y"):
+            if type(data[key]) is not bool:
+                raise ValueError("Invalid axis orientation")
+        auto = data["auto_range"]
+        if len(auto) != 2 or any(not isinstance(a, (bool, float, int)) or not np.isfinite(a) or not 0 <= a <= 1 for a in auto):
+            raise ValueError("Invalid auto-range settings")
+        expected = set()
+        for i, d in enumerate(datasets):
+            expected.add((i,))
+            for j, g in enumerate(d.groups):
+                expected.add((i, j))
+                for k, curve in enumerate(g.curves):
+                    expected.add((i, j, k))
+                    pg.mkPen(curve.color)
+                    if calibration is not None and not np.isfinite(calibration.transform(curve.points)).all():
+                        raise ValueError("Non-finite calibrated curve")
+        states = {}
+        for state in data["tree"]:
+            address = tuple(state["path"])
+            if address in states or address not in expected:
+                raise ValueError("Invalid tree address")
+            if any(type(state[key]) is not bool for key in ("visible", "expanded", "selected")):
+                raise ValueError("Invalid tree state")
+            states[address] = state
+        if set(states) != expected or sum(s["selected"] for s in states.values()) > 1:
+            raise ValueError("Incomplete or invalid tree state")
+        return calibration, states
+
+    def _restore_project(self, data, datasets):
+        calibration, states = self._validate_project(data, datasets)
+        self.tree.clear()
+        self.plot.clear()
+        self.datasets.clear()
+        self.calibration = calibration
+        self.tolerance.setValue(float(data["tolerance"]))
+        for dataset in datasets:
+            self._add_dataset(dataset)
+            self.datasets[dataset.source_path] = dataset
+        self.tree.blockSignals(True)
+        try:
+            for address, node in self._tree_nodes():
+                state = states[address]
+                if hasattr(node, "plot_item"):
+                    node.setCheckState(0, QtCore.Qt.Checked if state["visible"] else QtCore.Qt.Unchecked)
+                    node.plot_item.setVisible(state["visible"])
+                node.setExpanded(state["expanded"])
+                node.setSelected(state["selected"])
+                if state["selected"]:
+                    self.tree.setCurrentItem(node)
+        finally:
+            self.tree.blockSignals(False)
+        self._selection_changed()
+        self._update_summary()
+        self.splitter.setSizes(data["splitter_sizes"])
+        view = self.plot.getViewBox()
+        self.plot.setLabel("bottom", "SVG X" if calibration is None else "N11")
+        self.plot.setLabel("left", "SVG Y" if calibration is None else "Q11")
+        view.invertX(data["invert_x"])
+        view.invertY(data["invert_y"])
+        aspect = data["aspect_locked"]
+        view.setAspectLocked(aspect is not False, ratio=aspect if aspect else 1)
+        view.setRange(xRange=data["view_range"][0], yRange=data["view_range"][1], padding=0)
+        view.enableAutoRange(x=data["auto_range"][0], y=data["auto_range"][1])
+
+    def open_project(self):
+        if self.calibration_dialog is not None:
+            return
+        filename, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open HillChart project", self.project_path or "",
+            "HillChart projects (*.hcp);;All files (*.*)")
+        if not filename:
+            return
+        try:
+            data, datasets = load_project(filename)
+            self._validate_project(data, datasets)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Open project failed", str(exc))
+            return
+        if self.datasets and QtWidgets.QMessageBox.question(
+                self, "Replace HillChart workspace",
+                "Opening this project replaces the current HillChart workspace. Continue?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+            return
+        backup, previous = self._project_payload(), list(self.datasets.values())
+        try:
+            self._restore_project(data, datasets)
+        except Exception as exc:
+            try:
+                self._restore_project(backup, previous)
+            except Exception as rollback:
+                QtWidgets.QMessageBox.critical(self, "Restore failed", f"{exc}\nRollback: {rollback}")
+                return
+            QtWidgets.QMessageBox.warning(self, "Open project failed", str(exc))
+            return
+        self.project_path = filename
+        self.window().statusBar().showMessage(f"HillChart project opened: {filename}", 5000)
