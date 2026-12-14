@@ -20,7 +20,20 @@ def validate_prototype(data):
         raise ValueError("Diameter and speed must be positive finite numbers.")
     if c.ndim != 1 or not c.size or not np.isfinite(c).all():
         raise ValueError("Enter finite polynomial coefficients, starting with c0.")
-    return {"D": d, "n": n, "a0_coefficients": c.tolist()}
+    result = {"D": d, "n": n, "a0_coefficients": c.tolist()}
+    keys = ("H_min", "H_max", "Q_min", "Q_max")
+    values = [data.get(key) for key in keys]
+    if all(v is None or (isinstance(v, str) and not v.strip()) for v in values):
+        return result
+    if any(v is None or (isinstance(v, str) and not v.strip()) for v in values):
+        raise ValueError("Enter all four operating limits or leave all blank.")
+    hmin, hmax, qmin, qmax = map(float, values)
+    if not np.isfinite([hmin, hmax, qmin, qmax]).all():
+        raise ValueError("Operating limits must be finite.")
+    if not 0 <= hmin < hmax or not qmin < qmax:
+        raise ValueError("Require 0 <= H min < H max and Q min < Q max.")
+    result.update(zip(keys, (hmin, hmax, qmin, qmax)))
+    return result
 
 
 class PrototypeDialog(QtWidgets.QDialog):
@@ -36,6 +49,17 @@ class PrototypeDialog(QtWidgets.QDialog):
         self.coefficients.setMaximumHeight(150)
         layout.addRow("Reference diameter [m]", self.diameter)
         layout.addRow("Rotational speed [rpm]", self.speed)
+        self.limit_fields = {}
+        for key, label in (("H_min", "Minimum net head [m]"),
+                           ("H_max", "Maximum net head [m]"),
+                           ("Q_min", "Minimum discharge [m³/s]"),
+                           ("Q_max", "Maximum discharge [m³/s]")):
+            field = QtWidgets.QLineEdit()
+            field.setPlaceholderText("Optional")
+            if data is not None and key in data:
+                field.setText(str(data[key]))
+            self.limit_fields[key] = field
+            layout.addRow(label, field)
         layout.addRow(QtWidgets.QLabel("a0 prototype [mm] = c0 + c1*a0 model + c2*a0 model² + ..."))
         layout.addRow("Coefficients (one per line, c0 first)", self.coefficients)
         self.preview_input = QtWidgets.QLineEdit()
@@ -68,7 +92,8 @@ class PrototypeDialog(QtWidgets.QDialog):
     def save(self):
         try:
             self.data = validate_prototype({"D": self.diameter.text(), "n": self.speed.text(),
-                                            "a0_coefficients": self.read_coefficients()})
+                                            "a0_coefficients": self.read_coefficients(),
+                                            **{key: field.text() for key, field in self.limit_fields.items()}})
         except (ValueError, TypeError) as exc:
             QtWidgets.QMessageBox.warning(self, "Invalid prototype data", str(exc))
             return
@@ -133,6 +158,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.plot.setLabel("left", "SVG Y")
         self.plot.setAspectLocked(True)
         self.plot.invertY(True)
+        self._create_operating_envelope()
         plot_panel = QtWidgets.QWidget()
         plot_layout = QtWidgets.QVBoxLayout(plot_panel)
         plot_layout.setContentsMargins(0, 0, 0, 0)
@@ -410,6 +436,28 @@ class HillChartWorkspace(QtWidgets.QWidget):
             self.prototype_data = dialog.data
             self._prototype_changed()
 
+    def _create_operating_envelope(self):
+        self.operating_envelope = pg.PlotDataItem(
+            pen=pg.mkPen("#d62728", width=2))
+        self.operating_envelope.setZValue(20)
+        self.plot.addItem(self.operating_envelope)
+        self.operating_envelope.hide()
+
+    def _refresh_operating_envelope(self):
+        data = self.prototype_data or {}
+        keys = ("H_min", "H_max", "Q_min", "Q_max")
+        visible = (self.prototype_check.isChecked()
+                   and not self._prototype_blocker()
+                   and all(key in data for key in keys))
+        if visible:
+            hmin, hmax, qmin, qmax = (data[key] for key in keys)
+            self.operating_envelope.setData(
+                [hmin, hmax, hmax, hmin, hmin],
+                [qmin, qmin, qmax, qmax, qmin])
+        else:
+            self.operating_envelope.setData([], [])
+        self.operating_envelope.setVisible(visible)
+
     def _prototype_changed(self, *_):
         blocker = self._prototype_blocker()
         self.prototype_note.setText(blocker)
@@ -425,6 +473,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         raw = self.calibration is None and not self.prototype_check.isChecked()
         self.plot.setAspectLocked(raw)
         self.plot.invertY(raw)
+        self._refresh_operating_envelope()
         self.plot.autoRange()
         self._refresh_data_table()
         self._refresh_3d(reset_camera=True)
@@ -747,6 +796,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self._set_view_mode(False)
         self.tree.clear()
         self.plot.clear()
+        self._create_operating_envelope()
         self.datasets.clear()
         self.calibration = calibration
         self.prototype_data = validate_prototype(data.get("prototype_data"))
