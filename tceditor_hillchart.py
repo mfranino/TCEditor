@@ -341,6 +341,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         view = self.plot.getViewBox()
         return {
             "datasets": [encode_dataset(d) for d in self.datasets.values()],
+            "characteristic": self.window().characteristic_project_payload(),
             "calibration": None if self.calibration is None else {
                 "source": self.calibration.source.tolist(),
                 "target": self.calibration.target.tolist()},
@@ -362,8 +363,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
         if self.calibration_dialog is not None:
             return
         filename, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save HillChart project", self.project_path or "HillChart.hcp",
-            "HillChart projects (*.hcp);;All files (*.*)")
+            self, "Save TCEditor project", self.project_path or "TCEditor.hcp",
+            "TCEditor projects (*.hcp);;All files (*.*)")
         if not filename:
             return
         if not filename.lower().endswith(".hcp"):
@@ -374,7 +375,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Save project failed", str(exc))
             return
         self.project_path = filename
-        self.window().statusBar().showMessage(f"HillChart project saved: {filename}", 5000)
+        self.window().statusBar().showMessage(f"TCEditor project saved: {filename}", 5000)
 
     def _validate_project(self, data, datasets):
         cal = data["calibration"]
@@ -459,32 +460,39 @@ class HillChartWorkspace(QtWidgets.QWidget):
         if self.calibration_dialog is not None:
             return
         filename, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Open HillChart project", self.project_path or "",
-            "HillChart projects (*.hcp);;All files (*.*)")
+            self, "Open TCEditor project", self.project_path or "",
+            "TCEditor projects (*.hcp);;All files (*.*)")
         if not filename:
             return
         try:
             data, datasets = load_project(filename)
             self._validate_project(data, datasets)
+            if "characteristic" in data:
+                self.window().validate_characteristic_project(data["characteristic"])
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Open project failed", str(exc))
             return
-        if self.datasets and QtWidgets.QMessageBox.question(
-                self, "Replace HillChart workspace",
-                "Opening this project replaces the current HillChart workspace. Continue?",
+        owner = self.window()
+        if (self.datasets or owner.files or owner.vis_files) and QtWidgets.QMessageBox.question(
+                self, "Replace project workspace",
+                "Opening this project replaces the saved workspaces. Continue?",
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
                 QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
             return
         backup, previous = self._project_payload(), list(self.datasets.values())
         try:
             self._restore_project(data, datasets)
+            if "characteristic" in data:
+                owner.restore_characteristic_project(data["characteristic"])
         except Exception as exc:
             try:
                 self._restore_project(backup, previous)
+                if "characteristic" in data:
+                    owner.restore_characteristic_project(backup["characteristic"])
             except Exception as rollback:
                 QtWidgets.QMessageBox.critical(self, "Restore failed", f"{exc}\nRollback: {rollback}")
                 return
             QtWidgets.QMessageBox.warning(self, "Open project failed", str(exc))
             return
         self.project_path = filename
-        self.window().statusBar().showMessage(f"HillChart project opened: {filename}", 5000)
+        self.window().statusBar().showMessage(f"TCEditor project opened: {filename}", 5000)
