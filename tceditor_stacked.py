@@ -124,8 +124,8 @@ class StackedCharacteristicWindow(MultiFileCharacteristicWindow):
         characteristic_workspace = self.takeCentralWidget()
         self.workspace_tabs.addTab(characteristic_workspace, "Characteristic")
         self.hillchart_tab = QtWidgets.QWidget()
-        self.hillchart_tab.setObjectName("HilChartWorkspace")
-        self.workspace_tabs.addTab(self.hillchart_tab, "HilChart")
+        self.hillchart_tab.setObjectName("HillChartWorkspace")
+        self.workspace_tabs.addTab(self.hillchart_tab, "HillChart")
         self.workspace_tabs.setCurrentIndex(0)
         self.setCentralWidget(self.workspace_tabs)
 
