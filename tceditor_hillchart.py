@@ -1,16 +1,20 @@
 """HillChart workspace: import SVG datasets and toggle groups or curves."""
 from pathlib import Path
 
+import numpy as np
 import pyqtgraph as pg
 from qtpy import QtCore, QtWidgets
 
 from hillchart_svg import import_svg
+from hillchart_calibration import CalibrationDialog, TwoPointCalibration
 
 
 class HillChartWorkspace(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.datasets = {}
+        self.calibration = None
+        self.calibration_dialog = None
         self.setObjectName("HillChartWorkspace")
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -33,6 +37,10 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.tree.setHeaderLabels(["Datasets / Groups / Curves"])
         self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         controls.addWidget(self.tree, 1)
+        self.calibrate_button = QtWidgets.QPushButton("Calibrate")
+        self.calibrate_button.setEnabled(False)
+        self.calibrate_button.clicked.connect(self.open_calibration)
+        controls.addWidget(self.calibrate_button)
         self.summary = QtWidgets.QLabel("No SVG datasets loaded")
         self.summary.setWordWrap(True)
         controls.addWidget(self.summary)
@@ -47,6 +55,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([320, 900])
+        self.plot.scene().sigMouseClicked.connect(self._calibration_click)
         self.tree.itemChanged.connect(self._visibility_changed)
         self.tree.itemSelectionChanged.connect(self._selection_changed)
 
@@ -68,6 +77,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
                 self.datasets[key] = dataset
             except Exception as exc:
                 errors.append(f"{Path(filename).name}: {exc}")
+        self.calibrate_button.setEnabled(bool(self.datasets))
         total_groups = sum(len(d.groups) for d in self.datasets.values())
         total_curves = sum(len(g.curves) for d in self.datasets.values() for g in d.groups)
         self.summary.setText(
@@ -91,8 +101,9 @@ class HillChartWorkspace(QtWidgets.QWidget):
                 leaf.setFlags(leaf.flags() | QtCore.Qt.ItemIsUserCheckable)
                 leaf.setCheckState(0, QtCore.Qt.Checked)
                 leaf.setToolTip(0, f"{len(curve.points)} points | {curve.color}")
+                points = self._display_points(curve.points)
                 item = pg.PlotDataItem(
-                    curve.points[:, 0], curve.points[:, 1],
+                    points[:, 0], points[:, 1],
                     pen=pg.mkPen(curve.color, width=1.5))
                 leaf.curve = curve
                 leaf.plot_item = item
@@ -130,3 +141,73 @@ class HillChartWorkspace(QtWidgets.QWidget):
                 item.plot_item.setPen(pg.mkPen(item.curve.color, width=3 if active else 1.5))
                 item.plot_item.setZValue(1 if active else 0)
             iterator += 1
+
+
+    def _display_points(self, points):
+        return points if self.calibration is None else self.calibration.transform(points)
+
+    def open_calibration(self):
+        if not self.datasets:
+            return
+        if self.calibration_dialog is not None:
+            self.calibration_dialog.raise_()
+            return
+        dialog = CalibrationDialog(self, self.calibration)
+        self.calibration_dialog = dialog
+        self.import_button.setEnabled(False)
+        self.marker = pg.ScatterPlotItem(size=12, symbol="+", pen=pg.mkPen("k", width=2))
+        self.marker.setZValue(100)
+        self.plot.addItem(self.marker, ignoreBounds=True)
+        dialog.points_changed.connect(self._show_calibration_points)
+        dialog.applied.connect(self._apply_calibration)
+        dialog.finished.connect(self._close_calibration)
+        self._show_calibration_points()
+        dialog.show()
+
+    def _calibration_click(self, event):
+        dialog = self.calibration_dialog
+        if dialog is None or dialog.pick_index is None or event.button() != QtCore.Qt.LeftButton:
+            return
+        view = self.plot.getViewBox()
+        if not view.sceneBoundingRect().contains(event.scenePos()):
+            return
+        p = view.mapSceneToView(event.scenePos())
+        point = np.array([p.x(), p.y()])
+        if self.calibration is not None:
+            point = self.calibration.inverse(point)
+        dialog.set_point(point)
+        event.accept()
+
+    def _show_calibration_points(self):
+        dialog = self.calibration_dialog
+        if dialog is None:
+            return
+        points = [p for p in dialog.points if p is not None]
+        if points:
+            xy = self._display_points(np.asarray(points))
+            self.marker.setData(x=xy[:, 0], y=xy[:, 1])
+        else:
+            self.marker.setData([], [])
+
+    def _apply_calibration(self, calibration):
+        self.calibration = calibration
+        iterator = QtWidgets.QTreeWidgetItemIterator(self.tree)
+        while iterator.value():
+            item = iterator.value()
+            if hasattr(item, "plot_item"):
+                points = self._display_points(item.curve.points)
+                item.plot_item.setData(points[:, 0], points[:, 1])
+            iterator += 1
+        self.plot.setAspectLocked(False)
+        self.plot.invertY(False)
+        self.plot.setLabel("bottom", "N11")
+        self.plot.setLabel("left", "Q11")
+        self.plot.autoRange()
+
+    def _close_calibration(self, result):
+        self.plot.removeItem(self.marker)
+        self.marker = None
+        dialog = self.calibration_dialog
+        self.calibration_dialog = None
+        self.import_button.setEnabled(True)
+        dialog.deleteLater()
