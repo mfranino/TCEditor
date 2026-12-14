@@ -127,6 +127,9 @@ class HillChartWorkspace(QtWidgets.QWidget):
         project_row.addWidget(self.save_project_button)
         controls.addLayout(project_row)
         controls.addWidget(self.import_button)
+        self.group_by_color = QtWidgets.QCheckBox("Group paths by color")
+        self.group_by_color.setToolTip("Apply to new SVG imports; existing datasets are unchanged.")
+        controls.addWidget(self.group_by_color)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Bezier tolerance [SVG units]"))
         self.tolerance = QtWidgets.QDoubleSpinBox()
@@ -226,7 +229,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
             if key in self.datasets:
                 continue
             try:
-                dataset = import_svg(key, self.tolerance.value())
+                dataset = import_svg(key, self.tolerance.value(),
+                                     group_by_color=self.group_by_color.isChecked())
                 self._add_dataset(dataset)
                 self.datasets[key] = dataset
             except Exception as exc:
@@ -714,6 +718,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
                 "source": self.calibration.source.tolist(),
                 "target": self.calibration.target.tolist()},
             "tolerance": self.tolerance.value(),
+            "group_by_color": self.group_by_color.isChecked(),
             "splitter_sizes": self.splitter.sizes(),
             "view_range": view.viewRange(),
             "aspect_locked": view.state["aspectLocked"],
@@ -751,6 +756,8 @@ class HillChartWorkspace(QtWidgets.QWidget):
             raise ValueError("Invalid prototype view state")
         cal = data["calibration"]
         calibration = None if cal is None else TwoPointCalibration(cal["source"], cal["target"])
+        if type(data.get("group_by_color", False)) is not bool:
+            raise ValueError("Invalid SVG grouping setting")
         tolerance = float(data["tolerance"])
         if not np.isfinite(tolerance) or not self.tolerance.minimum() <= tolerance <= self.tolerance.maximum():
             raise ValueError("Invalid import tolerance")
@@ -804,6 +811,7 @@ class HillChartWorkspace(QtWidgets.QWidget):
         self.prototype_check.setChecked(bool(data.get("prototype_view", False)))
         self.prototype_check.blockSignals(False)
         self.tolerance.setValue(float(data["tolerance"]))
+        self.group_by_color.setChecked(data.get("group_by_color", False))
         for dataset in datasets:
             self._add_dataset(dataset)
             self.datasets[dataset.source_path] = dataset
